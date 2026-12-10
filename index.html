@@ -1,7 +1,201 @@
-To design an object that uses lighting to effect / enhance human emotions. A lava lamp which senses the color of the room, or a color card inserted into a slot in the lamp, and slowly fades to match said color.
+// Color-Adapting Lava Lamp
+// Senses the color of the light around it (or a card in the slot),
+// fades into that color (or its opposite), then holds it.
+#include <Wire.h>
+#include <Adafruit_APDS9960.h>
+#include <Adafruit_NeoPixel.h>
 
-My goal was to study the behavior about how light can enhance / evoke human emotion. To do this, I had the idea of designing a neutral light source, a lamp, which had a lava lamp feature to reinforce the idea behind the behavior, as much like human emotions are fluid/constantly changing, so is the lamp as it scans the room and changes into whatever color it reads, blending in like a chameleon. For a more curated experience, I also built in a slot for a card to be inserted that has a specific color, so a person can put the color of their choice in the slot to select and keep the lamp a specific color.
+// ESP32 DevKit (38-pin, Inland): pins are GPIO numbers.
+const int RING_PIN = 25;        // NeoPixel ring's Data Input, through the 220 ohm resistor
+const int RING_PIXELS = 24;
+const int READ_LIGHT_PIN = 33;
 
-Credits:
-https://www.tiktok.com/t/ZT5ByFV4S/ - for how to make a lava lamp
-https://claude.ai/login - for coding
+// ---- behavior knobs (sliders) ----
+int MODE = 1;
+int CHANGE_AMOUNT = 35;
+int SETTLE_TIME = 0;
+int FADE_TIME = 800;
+long HOLD_TIME = 0;
+int BRIGHTNESS = 100;
+
+// ---- fixed tuning ----
+const int CARD_NEAR = 40;     // proximity reading that means a card is in the slot
+const int DARK_LEVEL = 8;     // below this it's too dark to judge color
+const float VIVID = 0.85;     // how hard faint tints are pushed toward bold colors
+const int RING_MAX = 50;      // ring ceiling (of 255): about 280 mA even at white, so USB can carry it
+
+Adafruit_APDS9960 apds;
+Adafruit_NeoPixel ring(RING_PIXELS, RING_PIN, NEO_GRB + NEO_KHZ800);
+uint32_t shownColor = 0xFFFFFFFF;   // what the ring shows now, so it's only rewritten on a change
+
+int seenR = 255, seenG = 255, seenB = 255;
+int candR = 255, candG = 255, candB = 255;
+int acceptedR = 255, acceptedG = 255, acceptedB = 255;
+float fromR = 255, fromG = 255, fromB = 255;
+float toR = 255, toG = 255, toB = 255;
+float lampR = 255, lampG = 255, lampB = 255;
+
+unsigned long candSince = 0;
+unsigned long fadeStart = 0;
+unsigned long holdStart = 0;
+unsigned long lightSwitchedAt = 0;
+unsigned long lastPrint = 0;
+
+int state = 0;          // 0 listening, 1 melting, 2 holding
+bool cardNear = false;
+bool sensorOK = false;
+uint16_t rawR = 0, rawG = 0, rawB = 0, rawC = 0;
+int prox = 0;
+int changeNow = 0;
+
+void setup() {
+  Serial.begin(9600);
+  Serial.setTimeout(20);
+  ring.begin();
+  ring.clear();
+  ring.show();
+  pinMode(READ_LIGHT_PIN, OUTPUT);
+  digitalWrite(READ_LIGHT_PIN, LOW);
+
+  sensorOK = apds.begin();
+  if (sensorOK) {
+    apds.setADCIntegrationTime(50);
+    apds.enableColor(true);
+    apds.enableProximity(true);
+  } else {
+    Serial.println("Color sensor not found - check VIN (3V3), GND, SDA (GPIO21), SCL (GPIO22)");
+  }
+  showLamp();
+}
+
+int colorDiff(int r1, int g1, int b1, int r2, int g2, int b2) {
+  return abs(r1 - r2) + abs(g1 - g2) + abs(b1 - b2);
+}
+
+// Turn a raw reading into a bold color, ignoring how bright the room is.
+void makeVivid(uint16_t r, uint16_t g, uint16_t b, int &oR, int &oG, int &oB) {
+  float total = (float)r + (float)g + (float)b;
+  if (total < 1) return;
+  float fr = r / total;
+  float fg = g / total;
+  float fb = b / total;
+  float mx = max(fr, max(fg, fb));
+  float mn = min(fr, min(fg, fb));
+  float floorV = mn * VIVID;
+  float span = mx - floorV;
+  if (span < 0.0001) { oR = 255; oG = 255; oB = 255; return; }
+  oR = constrain((int)((fr - floorV) / span * 255.0), 0, 255);
+  oG = constrain((int)((fg - floorV) / span * 255.0), 0, 255);
+  oB = constrain((int)((fb - floorV) / span * 255.0), 0, 255);
+}
+
+// Match the color, or pick its opposite.
+void chooseTarget() {
+  int mx = max(acceptedR, max(acceptedG, acceptedB));
+  int mn = min(acceptedR, min(acceptedG, acceptedB));
+  bool colorful = (mx - mn) > 60;
+  if (MODE == 2 && colorful) {
+    toR = 255 - acceptedR;
+    toG = 255 - acceptedG;
+    toB = 255 - acceptedB;
+  } else {
+    toR = acceptedR;
+    toG = acceptedG;
+    toB = acceptedB;
+  }
+}
+
+// The whole ring shows the lamp's color; BRIGHTNESS scales it under the RING_MAX ceiling.
+void showLamp() {
+  float k = constrain(BRIGHTNESS, 0, 100) / 100.0 * RING_MAX / 255.0;
+  uint32_t c = ring.Color((uint8_t)(lampR * k), (uint8_t)(lampG * k), (uint8_t)(lampB * k));
+  if (c == shownColor) return;
+  shownColor = c;
+  ring.fill(c);
+  ring.show();
+}
+
+void loop() {
+  studioTune();
+  unsigned long now = millis();
+
+  // SENSE: is a card in the slot, and what color does it see?
+  if (sensorOK) {
+    prox = apds.readProximity();
+    bool near = prox > CARD_NEAR;
+    if (near != cardNear) {
+      cardNear = near;
+      digitalWrite(READ_LIGHT_PIN, cardNear ? HIGH : LOW);
+      lightSwitchedAt = now;
+    }
+    if (apds.colorDataReady()) {
+      apds.getColorData(&rawR, &rawG, &rawB, &rawC);
+      bool lightSettled = (now - lightSwitchedAt) > 150;
+      if (lightSettled && rawC >= DARK_LEVEL) {
+        makeVivid(rawR, rawG, rawB, seenR, seenG, seenB);
+      }
+    }
+  }
+
+  // INTERPRET: has a new color stayed put long enough?
+  if (colorDiff(seenR, seenG, seenB, candR, candG, candB) > CHANGE_AMOUNT / 2) {
+    candR = seenR; candG = seenG; candB = seenB;
+    candSince = now;
+  }
+  changeNow = colorDiff(candR, candG, candB, acceptedR, acceptedG, acceptedB);
+
+  if (state == 2 && (long)(now - holdStart) >= HOLD_TIME) {
+    state = 0;
+  }
+
+  if (state == 0 && changeNow > CHANGE_AMOUNT && (long)(now - candSince) >= (long)SETTLE_TIME) {
+    acceptedR = candR; acceptedG = candG; acceptedB = candB;
+    chooseTarget();
+    fromR = lampR; fromG = lampG; fromB = lampB;
+    fadeStart = now;
+    state = 1;
+  }
+
+  // ACT: melt into the new color with an eased fade
+  if (state == 1) {
+    float t = (FADE_TIME > 0) ? (now - fadeStart) / (float)FADE_TIME : 1.0;
+    if (t >= 1.0) {
+      t = 1.0;
+      state = 2;
+      holdStart = now;
+    }
+    float e = t * t * (3.0 - 2.0 * t);
+    lampR = fromR + (toR - fromR) * e;
+    lampG = fromG + (toG - fromG) * e;
+    lampB = fromB + (toB - fromB) * e;
+  }
+
+  showLamp();
+
+  if (now - lastPrint >= 80) {
+    lastPrint = now;
+    Serial.print("light:"); Serial.print(rawC);
+    Serial.print(" prox:"); Serial.print(prox);
+    Serial.print(" change:"); Serial.print(changeNow);
+    Serial.print(" lampR:"); Serial.print((int)lampR);
+    Serial.print(" lampG:"); Serial.print((int)lampG);
+    Serial.print(" lampB:"); Serial.print((int)lampB);
+    Serial.print(" state:"); Serial.println(state);
+  }
+}
+
+void studioTune() {
+  if (!Serial.available()) return;
+  String line = Serial.readStringUntil('\n');
+  int eq = line.indexOf('=');
+  if (eq < 1) return;
+  String name = line.substring(0, eq); name.trim();
+  float v = line.substring(eq + 1).toFloat();
+  if (name == "MODE") MODE = v;
+  else if (name == "CHANGE_AMOUNT") CHANGE_AMOUNT = v;
+  else if (name == "SETTLE_TIME") SETTLE_TIME = v;
+  else if (name == "FADE_TIME") FADE_TIME = v;
+  else if (name == "HOLD_TIME") HOLD_TIME = v;
+  else if (name == "BRIGHTNESS") BRIGHTNESS = v;
+}
+
